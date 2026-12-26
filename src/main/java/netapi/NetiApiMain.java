@@ -24,6 +24,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 public class NetiApiMain implements IMusicApi {
@@ -32,6 +33,12 @@ public class NetiApiMain implements IMusicApi {
 
     private File configFile;
     private ConfigObj config;
+
+    /** getPlayUrl 结果的最长复用时间，供紧随其后的备用地址生成使用。 */
+    private static final long PLAY_URL_CACHE_MS = 60_000L;
+
+    /** 最近一次成功解析的主播放地址。 */
+    private volatile CachedPlayUrl cachedPlayUrl;
 
     public NetiApiMain() {
         AllMusic.log.data("<light_purple>[AllMusic3]<yellow>正在初始化网络爬虫");
@@ -201,16 +208,59 @@ public class NetiApiMain implements IMusicApi {
             params.addProperty("encodeType", "aac");
         }
         HttpResObj res = NetApiHttpClient.post("https://music.163.com/weapi/song/enhance/player/url/v1", params, EncryptType.WEAPI, null);
+        String url = null;
         if (res != null && res.ok) {
             try {
                 TrialInfoObj obj = AllMusic.gson.fromJson(res.data, TrialInfoObj.class);
-                return obj.getUrl();
+                url = obj.getUrl();
             } catch (Exception e) {
                 AllMusic.log.data("<light_purple>[AllMusic3]<red>播放连接解析错误：" + res.data);
                 e.printStackTrace();
             }
         }
-        return null;
+        if (url != null && !url.isEmpty()) {
+            cachedPlayUrl = new CachedPlayUrl(id, url, System.currentTimeMillis());
+        } else if (cachedPlayUrl != null && id != null && id.equals(cachedPlayUrl.id)) {
+            cachedPlayUrl = null;
+        }
+        return url;
+    }
+
+    /**
+     * 获取同内容 CDN 节点的备用播放地址。
+     * <p>
+     * 服务端在 getPlayUrl 之后立即调用本方法，优先复用其 60 秒内的解析结果；
+     * 缓存缺失或过期时重新解析一次主播放地址。
+     *
+     * @param id 音乐ID
+     * @return 备用播放地址列表；没有可用 CDN 节点时为空列表
+     */
+    @Override
+    public List<String> getPlayBackupUrls(String id) {
+        if (id == null) {
+            return Collections.emptyList();
+        }
+        CachedPlayUrl cached = cachedPlayUrl;
+        String url;
+        if (cached != null && id.equals(cached.id)
+                && System.currentTimeMillis() - cached.time <= PLAY_URL_CACHE_MS) {
+            url = cached.url;
+        } else {
+            url = getPlayUrl(id);
+        }
+        return NetEaseCdnFallback.backupUrls(url);
+    }
+
+    private static final class CachedPlayUrl {
+        final String id;
+        final String url;
+        final long time;
+
+        CachedPlayUrl(String id, String url, long time) {
+            this.id = id;
+            this.url = url;
+            this.time = time;
+        }
     }
 
     /**
